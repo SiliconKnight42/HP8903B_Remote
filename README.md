@@ -12,6 +12,7 @@ Measurement types/modes:
 - Frequency (only in AC Level mode)
 - SINAD
 - Distortion
+
 Single measurement, or automatic/continuous measurements.
 
 Filters - selection of any of up the 4 input filters (my instrument has the 400Hz HPF and CCITT Weighting installed, so those are the labels in the UI)
