@@ -34,9 +34,10 @@ Relative/Absolute Option:
   Level, SINAD, and Distortion measurements also support Relative and Absolute (called Ratio on the original instrument) modes:
     Linear is reported in % and Log is reported in dB, with the initial, unchanged input reading as 100% or 0dB.
   
-All display units are converted to standard "Engineering Notation" (making is easier to read 25mV rather than +25000E-4)
+All display units are converted to standard "Engineering Notation" 
+  (making it easier to read 25mV rather than +25000E-4)
 
-This is built using PyVISA to access the instrument via the GPIB bus.  My setup uses a Keysight 82357B USB to GPIB adpater (and Keysight VISA drivers).  I don't know if this will work for other interfaces.
+This is built using PyVISA (requires Python v3.8+) to access the instrument via the GPIB bus.  My setup uses a Keysight 82357B USB to GPIB adpater (and Keysight VISA drivers).  I don't know if this will work for other interfaces.
 
 Features NOT included in this app include:
   Sweep functions, SNR, Distortion Level
