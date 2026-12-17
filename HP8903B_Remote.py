@@ -14,7 +14,7 @@ from functools import wraps
 from tkinter import messagebox, ttk
 
 # Increment the patch component for each subsequent edit to this file.
-APP_VERSION = "0.9.18"
+APP_VERSION = "0.9.20"
 
 # Keep DLL search-directory handles alive so Windows can load VISA dependencies.
 _DLL_DIRECTORY_HANDLES = []
@@ -172,8 +172,8 @@ class HP8903BRemote:
 		self._last_selected_measurement_mode = self.mode.get()
 		self.frequency = tk.StringVar(value="1.000")  # Editable source frequency magnitude.
 		self.frequency_unit = tk.StringVar(value="kHz")  # Unit used to interpret the source frequency.
-		self.level = tk.StringVar(value="1.000")  # Editable source amplitude magnitude.
-		self.level_unit = tk.StringVar(value="dBm/dBu")  # Unit used to interpret source amplitude.
+		self.level = tk.StringVar(value="0.000")  # Editable source amplitude magnitude.
+		self.level_unit = tk.StringVar(value="V RMS")  # Unit used to interpret source amplitude.
 		self._updating_source_fields = False
 		self._source_settings_dirty = False
 		self.range_name = tk.StringVar(value="AUTO")  # Selected measurement range.
@@ -356,6 +356,13 @@ class HP8903BRemote:
 		self.set_source_button = self._button(
 			source_header, "SET SOURCE", self._set_source, width=15)
 		self.set_source_button.pack(side="right", pady=(0, 4))
+		self.set_source_off_button = tk.Button(
+			source_header, text="SET SOURCE OFF", command=self._set_source_off,
+			width=16, bg="#963c3c", fg="white", activebackground="#b94b4b",
+			activeforeground="white", relief="raised", bd=2,
+			font=("Segoe UI", 9, "bold"), padx=4, pady=4)
+		self.set_source_off_button.pack(side="right", padx=(0, 8), pady=(0, 4))
+		self._register_instrument_control(self.set_source_off_button)
 		for variable in (
 			self.frequency, self.frequency_unit, self.level,
 			self.level_unit, self.output_impedance,
@@ -1003,20 +1010,24 @@ class HP8903BRemote:
 				level = amplitude_volts * 1000
 			elif level_unit == "dBm/dBu":
 				if amplitude_volts == 0:
-					raise ValueError("A zero output cannot be represented in dBm/dBu")
-				level = 10 * math.log10(
-					amplitude_volts ** 2 / self._impedance_ohms() * 1000)
+					level_unit = "V RMS"
+					level = 0
+				else:
+					level = 10 * math.log10(
+						amplitude_volts ** 2 / self._impedance_ohms() * 1000)
 			else:
 				level = amplitude_volts
 			self._updating_source_fields = True
 			try:
 				self.frequency.set(frequency_value)
 				self.frequency_unit.set(frequency_unit)
+				self.level_unit.set(level_unit)
 				self.level.set(f"{level:.6g}")
 			finally:
 				self._updating_source_fields = False
 			self._set_source_settings_dirty(False)
 			self._refresh()
+			self._update_source_output_indicator()
 			self.status.set("Source settings synchronized from instrument")
 			if hasattr(self, "response"):
 				self._show_response(
@@ -1279,8 +1290,18 @@ class HP8903BRemote:
 		self._set_source_settings_dirty(False)
 		self.status.set("Source settings sent to instrument")
 		self._refresh()
+		self._update_source_output_indicator()
 		if self.read_mode.get() == "MANUAL":
 			self._measure_once()
+
+	@_shows_busy_state
+	def _set_source_off(self):
+		"""Set zero volts RMS and apply the source-off setting with one action."""
+		if not self.connected or self.instrument is None:
+			return
+		self.level.set("0.000")
+		self.level_unit.set("V RMS")
+		self._set_source()
 
 	def _source_fields_changed(self, *_args):
 		"""Mark the SET SOURCE button when a source input changes outside instrument sync."""
@@ -1295,6 +1316,17 @@ class HP8903BRemote:
 			button.configure(
 				bg="#a85d22" if dirty else self.KEY,
 				activebackground="#c7772e" if dirty else "#647278")
+
+	def _update_source_output_indicator(self):
+		"""Highlight confirmed nonzero voltage or any dBm/dBu source output."""
+		level_unit = self.level_unit.get()
+		if level_unit == "dBm/dBu":
+			source_is_on = True
+		elif level_unit in ("V RMS", "mV RMS"):
+			source_is_on = float(self.level.get()) != 0
+		else:
+			raise ValueError(f"Unsupported output level unit: {level_unit}")
+		self.readout.configure(bg="#8f2525" if source_is_on else "#111a18")
 
 	def _refresh(self):
 		"""Update the small readout with source settings without initiating hardware I/O."""
@@ -1521,8 +1553,8 @@ class HP8903BRemote:
 				try:
 					self.frequency.set("1.000")
 					self.frequency_unit.set("kHz")
-					self.level.set("1.000")
-					self.level_unit.set("dBm/dBu")
+					self.level.set("0.000")
+					self.level_unit.set("V RMS")
 					self.output_impedance.set("600 Ω")
 				finally:
 					self._updating_source_fields = False
