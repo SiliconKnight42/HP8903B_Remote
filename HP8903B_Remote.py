@@ -5,14 +5,16 @@ Run with Python 3.8+, PyVISA, and a compatible VISA backend; enter the
 instrument's VISA resource name to enable its controls and command console.
 """
 
-# v0.9 - Released 15Dec26 - initial basic app.
-
 import math
 import os
 import re
 import time
 import tkinter as tk
+from functools import wraps
 from tkinter import messagebox, ttk
+
+# Increment the patch component for each subsequent edit to this file.
+APP_VERSION = "0.9.18"
 
 # Keep DLL search-directory handles alive so Windows can load VISA dependencies.
 _DLL_DIRECTORY_HANDLES = []
@@ -25,7 +27,7 @@ _ENGINEERING_PREFIXES = {
 # Reverse the prefix lookup so parsed symbols can be converted back to powers of ten.
 _PREFIX_EXPONENTS = {prefix: exponent for exponent, prefix in _ENGINEERING_PREFIXES.items()}
 # Allow the instrument source time to settle before reading or changing settings.
-SOURCE_SETTLE_SECONDS = 0.5
+SOURCE_SETTLE_SECONDS = 0.3
 AUTO_READ_INTERVAL_MS = 250
 VISA_TIMEOUT_ERROR_CODE = -1073807339
 
@@ -78,6 +80,17 @@ def _is_visa_timeout(error):
 		return True
 	details = str(error).upper()
 	return "VI_ERROR_TMO" in details or str(VISA_TIMEOUT_ERROR_CODE) in details
+
+
+def _shows_busy_state(function):
+	@wraps(function)
+	def wrapped(self, *args, **kwargs):
+		self._begin_busy_state()
+		try:
+			return function(self, *args, **kwargs)
+		finally:
+			self._end_busy_state()
+	return wrapped
 
 
 def _format_engineering_value(value, unit):
@@ -144,12 +157,13 @@ class HP8903BRemote:
 	def __init__(self, root):
 		"""Initialize widget state as disconnected, then build and disable controls."""
 		self.root = root  # Tk root whose theme and window lifecycle are managed here.
-		root.title("HP 8903B Audio Analyzer — Remote Front Panel")
+		root.title(f"HP 8903B Audio Analyzer — Remote Front Panel v{APP_VERSION}")
 		root.configure(bg=self.BG)
 		root.minsize(890, 600)
 		self.instrument = None  # Active PyVISA instrument session, or None when disconnected.
 		self.resource_manager = None  # Manager kept open for the lifetime of the VISA session.
 		self.connected = False  # Gates all controls that can read or change instrument state.
+		self._busy_depth = 0
 		self._instrument_controls = []  # Widgets restored to their configured state after connecting.
 		self.auto_read_enabled = tk.BooleanVar(value=False)  # Enables periodic readings of the selected mode.
 		self.read_mode = tk.StringVar(value="MANUAL")
@@ -159,7 +173,9 @@ class HP8903BRemote:
 		self.frequency = tk.StringVar(value="1.000")  # Editable source frequency magnitude.
 		self.frequency_unit = tk.StringVar(value="kHz")  # Unit used to interpret the source frequency.
 		self.level = tk.StringVar(value="1.000")  # Editable source amplitude magnitude.
-		self.level_unit = tk.StringVar(value="V RMS")  # Unit used to interpret source amplitude.
+		self.level_unit = tk.StringVar(value="dBm/dBu")  # Unit used to interpret source amplitude.
+		self._updating_source_fields = False
+		self._source_settings_dirty = False
 		self.range_name = tk.StringVar(value="AUTO")  # Selected measurement range.
 		self.hp_bp_filter = tk.StringVar(value="")  # Exclusive HP/BP choice; empty means all off.
 		self.lp_filter = tk.StringVar(value="")  # Exclusive low-pass choice; empty means all off.
@@ -178,7 +194,6 @@ class HP8903BRemote:
 		self.output_impedance = tk.StringVar(value="600 Ω")  # Source termination used for level conversion.
 		self.display_value = tk.StringVar(value="--")  # Main display's formatted measurement value.
 		self.display_caption = tk.StringVar(value="NOT CONNECTED")  # Main display's measurement label.
-		self.ac_level_display_value = tk.StringVar(value="--")
 		self.frequency_display_value = tk.StringVar(value="--")
 		self.status = tk.StringVar(value="Not connected — press CONNECT")  # Latest connection or operation status.
 		self._build()
@@ -187,14 +202,18 @@ class HP8903BRemote:
 	def _build(self):
 		"""Construct the front panel and register widgets that require a connection."""
 		# Separate measurement display, controls, and connection utilities into columns.
-		header = tk.Frame(self.root, bg=self.BG, padx=14, pady=10)
+		header = tk.Frame(self.root, bg=self.BG, padx=14, pady=6)
 		header.pack(fill="x")
 		tk.Label(header, text="HEWLETT-PACKARD 8903B", fg=self.TEXT, bg=self.BG,
 				 font=("Segoe UI", 18, "bold")).pack(side="left")
 		tk.Label(header, text="AUDIO ANALYZER", fg="#aeb9bd", bg=self.BG,
 				 font=("Segoe UI", 10, "bold")).pack(side="left", padx=12, pady=(8, 0))
+		self.busy_indicator = tk.Label(
+			header, text="READY", fg="#9bc99b", bg=self.BG,
+			font=("Segoe UI", 9, "bold"), padx=8)
+		self.busy_indicator.pack(side="right", pady=(8, 0))
 
-		body = tk.Frame(self.root, bg=self.BG, padx=14, pady=4)
+		body = tk.Frame(self.root, bg=self.BG, padx=14, pady=2)
 		body.pack(fill="both", expand=True)
 		left = tk.Frame(body, bg=self.BG)
 		left.pack(side="left", fill="both", expand=True, padx=(0, 10))
@@ -202,59 +221,62 @@ class HP8903BRemote:
 		right.pack(side="right", fill="y")
 		right.pack_propagate(False)
 
-		screen = tk.Frame(left, bg=self.DISPLAY_BG, bd=5, relief="sunken", padx=14, pady=10)
-		screen.pack(fill="x", pady=(0, 10))
-		display_state_row = tk.Frame(screen, bg=self.DISPLAY_BG)
-		display_state_row.pack(fill="x", pady=(0, 3))
-		self.display_mode_indicator = tk.Label(
-			display_state_row, text="MANUAL | ON DEMAND", fg="#9bc99b",
-			bg=self.DISPLAY_BG, font=("Segoe UI", 9, "bold"), padx=8, pady=2)
-		self.display_mode_indicator.pack(side="right")
+		screen = tk.Frame(left, bg=self.DISPLAY_BG, bd=5, relief="sunken", padx=10, pady=6)
+		screen.pack(fill="x", pady=(0, 6))
 		self.display_area = tk.Frame(screen, bg=self.DISPLAY_BG)
 		self.display_area.pack(fill="x")
-		self.single_measurement_display = tk.Frame(self.display_area, bg=self.DISPLAY_BG)
-		tk.Label(self.single_measurement_display, textvariable=self.display_caption,
-				 fg=self.GREEN, bg=self.DISPLAY_BG, font=("Consolas", 11, "bold")).pack(anchor="w")
-		tk.Label(self.single_measurement_display, textvariable=self.display_value,
-				 fg=self.GREEN, bg=self.DISPLAY_BG, font=("Consolas", 35, "bold")).pack(
+		self.measurement_display = tk.Frame(
+			self.display_area, bg=self.DISPLAY_BG, height=90)
+		self.measurement_display.pack(fill="x")
+		self.measurement_display.pack_propagate(False)
+		frequency_reading = tk.Frame(self.measurement_display, bg=self.DISPLAY_BG)
+		frequency_reading.pack(side="left", fill="both", expand=True, padx=8, pady=3)
+		tk.Label(frequency_reading, text="FREQUENCY", fg=self.GREEN, bg=self.DISPLAY_BG,
+				 font=("Consolas", 11, "bold")).pack(anchor="w")
+		tk.Label(frequency_reading, textvariable=self.frequency_display_value,
+				 fg=self.GREEN, bg=self.DISPLAY_BG, font=("Consolas", 32, "bold")).pack(
 					 anchor="center", pady=3)
-		self.single_measurement_display.pack(fill="x")
-		self.dual_measurement_display = tk.Frame(self.display_area, bg=self.DISPLAY_BG)
-		for caption, value in (
-			("FREQUENCY", self.frequency_display_value),
-			("AC LEVEL", self.ac_level_display_value),
-		):
-			reading = tk.Frame(self.dual_measurement_display, bg=self.DISPLAY_BG)
-			reading.pack(side="left", fill="both", expand=True, padx=8, pady=3)
-			tk.Label(reading, text=caption, fg=self.GREEN, bg=self.DISPLAY_BG,
-					 font=("Consolas", 11, "bold")).pack(anchor="w")
-			tk.Label(reading, textvariable=value, fg=self.GREEN, bg=self.DISPLAY_BG,
-					 font=("Consolas", 25, "bold")).pack(anchor="center", pady=3)
-		self.readout = tk.Label(screen, text="1.000 kHz   1.000 V RMS",
+		primary_reading = tk.Frame(self.measurement_display, bg=self.DISPLAY_BG)
+		primary_reading.pack(side="left", fill="both", expand=True, padx=8, pady=3)
+		primary_caption_row = tk.Frame(primary_reading, bg=self.DISPLAY_BG)
+		primary_caption_row.pack(fill="x")
+		tk.Label(primary_caption_row, textvariable=self.display_caption, fg=self.GREEN,
+				 bg=self.DISPLAY_BG, font=("Consolas", 11, "bold")).pack(side="left")
+		self.display_mode_indicator = tk.Label(
+			primary_caption_row, text="MANUAL | ON DEMAND", fg="#9bc99b",
+			bg=self.DISPLAY_BG, font=("Segoe UI", 9, "bold"), padx=8, pady=2)
+		self.display_mode_indicator.pack(side="right")
+		tk.Label(primary_reading, textvariable=self.display_value, fg=self.GREEN,
+				 bg=self.DISPLAY_BG, font=("Consolas", 32, "bold")).pack(
+					 anchor="center", pady=3)
+		source_data_row = tk.Frame(screen, bg="#111a18")
+		source_data_row.pack(fill="x", pady=(2, 0))
+		self.readout = tk.Label(source_data_row, text="1.000 kHz   1.000 V RMS",
 								fg="#9bc99b", bg="#111a18", font=("Consolas", 10))
+		display_mode_controls = tk.Frame(source_data_row, bg="#111a18")
+		display_mode_controls.pack(side="right")
+		tk.Label(display_mode_controls, text="LOG / LIN", fg="#9bc99b",
+				 bg=self.DISPLAY_BG, font=("Segoe UI", 9, "bold")).pack(
+					 side="left", padx=(0, 5))
+		self.log_linear_button = tk.Button(
+			display_mode_controls, textvariable=self.log_linear_mode,
+			command=self._toggle_log_linear_mode, width=8, bg=self.KEY,
+			fg=self.TEXT, activebackground="#647278", activeforeground="white",
+			relief="raised", bd=2, font=("Segoe UI", 9, "bold"), padx=3, pady=1)
+		self.log_linear_button.pack(side="left")
+		self._register_instrument_control(self.log_linear_button)
+		tk.Label(display_mode_controls, text="REFERENCE", fg="#9bc99b",
+				 bg="#111a18", font=("Segoe UI", 9, "bold")).pack(
+					 side="left", padx=(10, 4))
+		self.reference_button = tk.Button(
+			display_mode_controls, textvariable=self.relative_absolute_mode,
+			command=self._toggle_relative_absolute_mode, width=10, bg=self.KEY,
+			fg=self.TEXT, activebackground="#647278", activeforeground="white",
+			relief="raised", bd=2, font=("Segoe UI", 9, "bold"), padx=3, pady=1)
+		self.reference_button.pack(side="left")
+		self._register_instrument_control(self.reference_button)
 		# This label keeps secondary source details visible beneath the primary measurement.
-		self.readout.pack(anchor="w")
-		mode_row = tk.Frame(screen, bg="#111a18")
-		mode_row.pack(anchor="e", pady=(4, 0))
-		tk.Label(mode_row, text="Log/Lin", fg="#9bc99b", bg="#111a18",
-				 font=("Segoe UI", 9)).pack(side="left", padx=(0, 5))
-		self.log_linear_choice = ttk.Combobox(
-			mode_row, textvariable=self.log_linear_mode,
-			values=("Linear", "Log"), state="readonly", width=8)
-		self.log_linear_choice.pack(side="left")
-		# The instrument's Log/Lin setting also determines measurement units shown below.
-		self.log_linear_choice.bind("<<ComboboxSelected>>", self._log_linear_mode_changed)
-		self._register_instrument_control(self.log_linear_choice, "readonly")
-		reference_row = tk.Frame(screen, bg="#111a18")
-		reference_row.pack(anchor="e", pady=(2, 0))
-		tk.Label(reference_row, text="Reference", fg="#9bc99b", bg="#111a18",
-				 font=("Segoe UI", 9)).pack(side="left", padx=(0, 5))
-		reference_choice = ttk.Combobox(
-			reference_row, textvariable=self.relative_absolute_mode,
-			values=("Absolute", "Relative"), state="readonly", width=10)
-		reference_choice.pack(side="left")
-		reference_choice.bind("<<ComboboxSelected>>", self._relative_absolute_mode_changed)
-		self._register_instrument_control(reference_choice, "readonly")
+		self.readout.pack(side="left", anchor="w", fill="x", expand=True)
 
 		modes = self._section(left, "MEASUREMENT FUNCTION")
 		measurement_function_row = tk.Frame(modes, bg=self.PANEL)
@@ -270,7 +292,7 @@ class HP8903BRemote:
 			self._register_instrument_control(button)
 
 		measurement_actions = tk.Frame(modes, bg=self.PANEL)
-		measurement_actions.pack(fill="x", pady=(5, 0))
+		measurement_actions.pack(fill="x", pady=(3, 0))
 		read_mode_row = tk.Frame(measurement_actions, bg=self.PANEL)
 		read_mode_row.pack(fill="x")
 		tk.Label(read_mode_row, text="READ MODE", bg=self.PANEL, fg=self.TEXT,
@@ -278,20 +300,23 @@ class HP8903BRemote:
 		for label, value in (("MANUAL", "MANUAL"), ("AUTO READ", "AUTO")):
 			button = tk.Radiobutton(
 				read_mode_row, text=label, variable=self.read_mode, value=value,
-				command=self._read_mode_changed, indicatoron=False, width=12,
-				bg=self.KEY, fg=self.TEXT, selectcolor="#60796c",
-				activebackground="#647278", activeforeground="white",
-				relief="raised", bd=2, font=("Segoe UI", 9, "bold"), padx=4, pady=4)
+				command=self._read_mode_changed, indicatoron=True, width=12,
+				bg=self.PANEL, fg=self.TEXT, selectcolor="#263b2b",
+				activebackground=self.PANEL, activeforeground="white",
+				relief="flat", bd=0, font=("Segoe UI", 9), padx=4, pady=2)
 			button.pack(side="left", padx=(0, 4))
 			self._register_instrument_control(button)
 
-		self.measurement_action_row = tk.Frame(measurement_actions, bg=self.PANEL)
-		self.measurement_action_row.pack(fill="x", pady=(5, 0))
-		self.measure_once_button = self._button(
-			self.measurement_action_row, "MEASURE ONCE", self._measure_once, width=19)
+		self.measurement_action_row = read_mode_row
+		self.measure_once_button = tk.Button(
+			self.measurement_action_row, text="MEASURE ONCE", command=self._measure_once,
+			width=17, bg="#287a45", fg="white", activebackground="#34985a",
+			activeforeground="white", relief="raised", bd=2,
+			font=("Segoe UI", 9, "bold"), padx=5, pady=4)
+		self._register_instrument_control(self.measure_once_button)
 		self.auto_read_pause_button = self._button(
 			self.measurement_action_row, "PAUSE AUTO READ",
-			self._toggle_auto_read_pause, width=19)
+			self._toggle_auto_read_pause, width=17)
 
 		controls = tk.Frame(left, bg=self.BG)
 		controls.pack(fill="both", expand=True)
@@ -326,6 +351,16 @@ class HP8903BRemote:
 
 		# Group frequency and amplitude controls because both configure the source.
 		output = self._section(controls, "OUTPUT SOURCE")
+		source_header = tk.Frame(output, bg=self.PANEL)
+		source_header.pack(fill="x")
+		self.set_source_button = self._button(
+			source_header, "SET SOURCE", self._set_source, width=15)
+		self.set_source_button.pack(side="right", pady=(0, 4))
+		for variable in (
+			self.frequency, self.frequency_unit, self.level,
+			self.level_unit, self.output_impedance,
+		):
+			variable.trace_add("write", self._source_fields_changed)
 		output_columns = tk.Frame(output, bg=self.PANEL)
 		output_columns.pack(fill="x")
 		frequency_controls = tk.Frame(output_columns, bg=self.PANEL)
@@ -357,14 +392,12 @@ class HP8903BRemote:
 						 self._set_output_impedance)
 		amplitude_presets = tk.Frame(source_controls, bg=self.PANEL)
 		amplitude_presets.pack(anchor="w", pady=(4, 0))
-		for label, value in (("-60 dBm", "-60"), ("-15 dBm", "-15"), ("10 dBm", "10")):
+		for label, value in (("-60 dBm", "-60"), ("-15 dBm", "-15"), ("-10 dBm", "-10")):
 			self._button(
 				amplitude_presets, label,
 				lambda value=value: self._set_amplitude_preset(value),
 				width=9,
 			).pack(side="left", padx=2)
-		self._button(output, "SET SOURCE", self._set_source, width=15).pack(
-			anchor="center", pady=(6, 8))
 		tk.Label(
 			output,
 			text=(
@@ -394,6 +427,14 @@ class HP8903BRemote:
 		# This button is the only instrument action enabled while disconnected.
 		self.disconnect_button = self._button(row, "DISCONNECT", self.disconnect, width=11)
 		self.disconnect_button.pack(side="left")
+		connection_command_row = tk.Frame(conn, bg=self.PANEL)
+		connection_command_row.pack(fill="x", pady=(4, 0))
+		self._button(
+			connection_command_row, "CLEAR BUS", self._send_clear_bus, width=11,
+		).pack(side="left", padx=(0, 4))
+		self._button(
+			connection_command_row, "RESET", self._send_reset_command, width=11,
+		).pack(side="left")
 		tk.Label(conn, textvariable=self.status, bg=self.PANEL, fg=self.AMBER,
 				 wraplength=245, justify="left").pack(anchor="w", pady=(8, 2))
 
@@ -445,16 +486,34 @@ class HP8903BRemote:
 		self.resource_entry.configure(state="disabled" if self.connected else "normal")
 		self._update_measurement_action_ui()
 
+	def _begin_busy_state(self):
+		"""Show one busy cue for an outer instrument action and its nested operations."""
+		self._busy_depth += 1
+		if self._busy_depth != 1:
+			return
+		self.busy_indicator.configure(text="WORKING...", fg=self.AMBER)
+		self.root.configure(cursor="watch")
+		self.root.update_idletasks()
+
+	def _end_busy_state(self):
+		"""Restore the idle cue when the outermost instrument action completes."""
+		self._busy_depth -= 1
+		if self._busy_depth:
+			return
+		self.busy_indicator.configure(text="READY", fg="#9bc99b")
+		self.root.configure(cursor="")
+		self.root.update_idletasks()
+
 	def _update_measurement_action_ui(self):
 		"""Show the action and display theme that match the selected read mode."""
 		if self.read_mode.get() == "MANUAL":
 			self.auto_read_pause_button.pack_forget()
-			self.measure_once_button.pack(side="left")
+			self.measure_once_button.pack(side="left", padx=(12, 0))
 			self.measure_once_button.configure(
 				state="normal" if self.connected else "disabled")
 		else:
 			self.measure_once_button.pack_forget()
-			self.auto_read_pause_button.pack(side="left")
+			self.auto_read_pause_button.pack(side="left", padx=(12, 0))
 			self.auto_read_pause_button.configure(
 				text="PAUSE AUTO READ" if self.auto_read_enabled.get()
 				else "RESUME AUTO READ",
@@ -478,9 +537,9 @@ class HP8903BRemote:
 			badge_background = "#8b6422"
 			badge_foreground = "#fff2d6"
 			label = "AUTO READ | PAUSED"
+		self._set_display_area_background(self.display_area, background)
 		self.display_mode_indicator.configure(
 			text=label, bg=badge_background, fg=badge_foreground)
-		self._set_display_area_background(self.display_area, background)
 
 	def _set_display_area_background(self, widget, background):
 		"""Apply one background color throughout the measurement readout only."""
@@ -517,9 +576,10 @@ class HP8903BRemote:
 			command=lambda selected_group=group: self._filter_group_changed(selected_group),
 			bg=self.PANEL, fg=self.TEXT, selectcolor=self.KEY,
 			activebackground=self.PANEL, activeforeground=self.TEXT,
-			indicatoron=False, relief="raised", bd=2, padx=4, pady=2,
+			indicatoron=False, relief="raised", bd=2, padx=6, pady=6,
+			font=("Segoe UI", 9, "bold"),
 		)
-		button.pack(anchor="w", pady=(0, 2))
+		button.pack(side="left", fill="both", expand=True, padx=3, pady=2)
 		self._register_instrument_control(button)
 
 	def _filter_group_configuration(self, group):
@@ -546,6 +606,7 @@ class HP8903BRemote:
 		else:
 			self._applied_lp_filter = selected
 
+	@_shows_busy_state
 	def _filter_group_changed(self, group):
 		"""Apply a radio selection and restore its last applied choice if I/O fails."""
 		if not self.connected or self.instrument is None:
@@ -567,7 +628,9 @@ class HP8903BRemote:
 			messagebox.showerror("Filter setting failed", str(exc))
 			return
 		self.status.set(f"{group} filters {'off' if not variable.get() else 'updated'}")
+		self.measure()
 
+	@_shows_busy_state
 	def _clear_filters(self):
 		"""Clear the low-pass and high-pass/band-pass filter groups in the instrument."""
 		if not self.connected or self.instrument is None:
@@ -591,9 +654,10 @@ class HP8903BRemote:
 			messagebox.showerror("Clear filters failed", str(exc))
 			return
 		self.status.set("All filters cleared (L0, H0)")
+		self.measure()
 
 	def _track_filter_command(self, command):
-		"""Synchronize exclusive filter choices when recognized filter commands are sent raw."""
+		"""Track recognized filter commands and report whether one changed filter state."""
 		if command == "H0":
 			self.hp_bp_filter.set("")
 		elif command == "H1":
@@ -607,27 +671,28 @@ class HP8903BRemote:
 		elif command == "L2":
 			self.lp_filter.set("L2")
 		else:
-			return
+			return False
 		self._applied_hp_bp_filter = self.hp_bp_filter.get()
 		self._applied_lp_filter = self.lp_filter.get()
+		return True
 
+	@_shows_busy_state
 	def _set_mode(self, value):
 		"""Select a measurement function and track the instrument's mode transitions."""
 		# Radiobutton sets its StringVar before invoking the command callback.
 		previous_mode = self._last_selected_measurement_mode
+		mode_changed = value != previous_mode
 		if previous_mode in self.log_linear_mode_by_function:
 			self.log_linear_mode_by_function[previous_mode] = self.log_linear_mode.get()
-		if (value != previous_mode and self.connected
-				and self.relative_absolute_mode.get() == "Relative"):
-			# Selecting another measurement function makes the instrument return to Absolute.
-			self.relative_absolute_mode.set("Absolute")
-			self._applied_relative_absolute_mode = "Absolute"
 		self.mode.set(value)
 		self._last_selected_measurement_mode = value
 		selected_mode = self.log_linear_mode_by_function[value]
 		self.log_linear_mode.set(selected_mode)
 		self._applied_log_linear_mode = selected_mode
-		self.log_linear_choice.configure(state="readonly")
+		if mode_changed and self.connected and self.instrument is not None:
+			self.relative_absolute_mode.set("Absolute")
+			self._relative_absolute_mode_changed()
+			return
 		self.measure()
 
 	def _update_connection_theme(self):
@@ -650,7 +715,6 @@ class HP8903BRemote:
 		"""Load a source-frequency preset without applying it until SET SOURCE is pressed."""
 		self.frequency.set(value)
 		self.frequency_unit.set(unit)
-		self._refresh()
 		if self.connected:
 			self.status.set("Frequency preset selected; click SET SOURCE to apply.")
 
@@ -658,7 +722,6 @@ class HP8903BRemote:
 		"""Load a source-amplitude preset without applying it until SET SOURCE is pressed."""
 		self.level.set(value)
 		self.level_unit.set("dBm/dBu")
-		self._refresh()
 		if self.connected:
 			self.status.set("Amplitude preset selected; click SET SOURCE to apply.")
 
@@ -717,6 +780,17 @@ class HP8903BRemote:
 		self._applied_log_linear_mode = selected_mode
 		self.log_linear_mode_by_function[self.mode.get()] = selected_mode
 
+	def _toggle_log_linear_mode(self):
+		"""Switch the Log/Linear mode using its current button label."""
+		if not self.connected or self.instrument is None:
+			return
+		next_mode = {"Linear": "Log", "Log": "Linear"}.get(self.log_linear_mode.get())
+		if next_mode is None:
+			raise ValueError(f"Unsupported Log/Linear mode: {self.log_linear_mode.get()}")
+		self.log_linear_mode.set(next_mode)
+		self._log_linear_mode_changed()
+
+	@_shows_busy_state
 	def _log_linear_mode_changed(self, _event=None):
 		"""Apply a Log/Linear selection and refresh any affected measurement."""
 		del _event
@@ -754,88 +828,46 @@ class HP8903BRemote:
 		self.relative_absolute_mode.set(selected_mode)
 		self._applied_relative_absolute_mode = selected_mode
 
-	def _recover_gpib_instrument(self):
-		"""Reset the GPIB interface, then reopen and clear the connected instrument."""
-		resource = str(getattr(
-			self.instrument, "resource_name", self.resource.get())).strip()
-		match = re.fullmatch(r"(GPIB\d+)::\d+::INSTR", resource, re.IGNORECASE)
-		if match is None:
-			raise ValueError(f"Automatic bus recovery requires a GPIB INSTR resource, got {resource!r}")
-		if self.resource_manager is None or self.instrument is None:
-			raise RuntimeError("The VISA connection is not available for recovery")
-
-		from pyvisa.constants import RENLineOperation
-
-		resource_manager = self.resource_manager
-		instrument = self.instrument
-		instrument.close()
-		self.instrument = None
-		time.sleep(0.2)
-
-		interface = resource_manager.open_resource(f"{match.group(1).upper()}::INTFC")
-		try:
-			interface.send_ifc()
-			time.sleep(0.2)
-			interface.control_ren(RENLineOperation.deassert)
-			time.sleep(0.3)
-		finally:
-			interface.close()
-
-		new_instrument = resource_manager.open_resource(resource)
-		try:
-			new_instrument.read_termination = "\n"
-			new_instrument.write_termination = "\n"
-			new_instrument.send_end = False
-			new_instrument.timeout = 5000
-			new_instrument.clear()
-			time.sleep(0.5)
-		except Exception as recovery_error:
-			try:
-				new_instrument.close()
-			except Exception as close_error:
-				raise RuntimeError(
-					f"{recovery_error}; failed to close the recovered VISA session: {close_error}"
-				) from recovery_error
-			raise
-		self.instrument = new_instrument
+	def _toggle_relative_absolute_mode(self):
+		"""Switch the reference mode using its current button label."""
+		if not self.connected or self.instrument is None:
+			return
+		next_mode = {
+			"Absolute": "Relative",
+			"Relative": "Absolute",
+		}.get(self.relative_absolute_mode.get())
+		if next_mode is None:
+			raise ValueError(
+				f"Unsupported Relative/Absolute mode: {self.relative_absolute_mode.get()}")
+		self.relative_absolute_mode.set(next_mode)
+		self._relative_absolute_mode_changed()
 
 	def _confirm_timeout_recovery(self, error):
-		"""Confirm and run GPIB bus recovery before retrying a timed-out operation."""
+		"""Attempt targeted GPIB local recovery, asking for manual LCL if it fails."""
 		resource = str(getattr(
 			self.instrument, "resource_name", self.resource.get())).strip()
 		is_gpib = re.fullmatch(r"GPIB\d+::\d+::INSTR", resource, re.IGNORECASE) is not None
+		recovery_error = None
+		if is_gpib and self.instrument is not None:
+			try:
+				from pyvisa.constants import RENLineOperation
+
+				self.instrument.control_ren(RENLineOperation.address_gtl)
+				time.sleep(0.2)
+				self.status.set("Sent targeted GPIB Go To Local; retrying the operation")
+				return True
+			except Exception as exc:
+				recovery_error = f"\n\nAutomatic targeted GPIB recovery failed: {exc}"
+
 		message = (
-			f"The instrument communication timed out:\n\n{error}\n\n"
-			"Recovery sends IFC and deasserts REN on the GPIB bus. This can temporarily "
-			"affect every instrument connected to that GPIB interface. Continue?"
-			if is_gpib else
-			f"The instrument communication timed out:\n\n{error}\n\n"
-			"Press the instrument's LCL button, then click Retry to reapply the "
-			"current measurement settings and try again.")
-		if not messagebox.askretrycancel("VISA timeout", message, parent=self.root):
-			return False
-		if not is_gpib:
-			return True
-		try:
-			self._recover_gpib_instrument()
-			return True
-		except Exception as recovery_error:
-			self.status.set(f"GPIB recovery failed: {recovery_error}")
-			messagebox.showerror("GPIB recovery failed", str(recovery_error), parent=self.root)
-			self.instrument = None
-			self.connected = False
-			if self.resource_manager is not None:
-				try:
-					self.resource_manager.close()
-				except Exception as close_error:
-					self.status.set(f"GPIB recovery and VISA cleanup failed: {close_error}")
-				self.resource_manager = None
-			self._update_connection_theme()
-			self._set_connection_controls()
-			return False
+			f"The instrument communication timed out:\n\n{error}"
+			f"{recovery_error or ''}\n\n"
+			"Press the HP 8903B's front-panel LCL button, then select Yes to retry "
+			"the operation. Select No to cancel. The app will not reset the GPIB bus.")
+		return messagebox.askyesno("VISA timeout", message, parent=self.root)
 
 	def _reapply_measurement_state(self):
-		"""Re-send current display settings and filters after GPIB recovery."""
+		"""Re-send current display settings and filters after restoring local control."""
 		if not self.connected or self.instrument is None:
 			raise RuntimeError("The instrument is no longer connected")
 		self._write_log_linear_mode()
@@ -844,7 +876,7 @@ class HP8903BRemote:
 		self._write_filter_group("LP")
 
 	def _retry_measurement_after_recovery(self, error):
-		"""Recover the connection, restore current settings, and retry one measurement."""
+		"""After local control is restored, reapply settings and retry one measurement."""
 		if not self._confirm_timeout_recovery(error):
 			return False
 		try:
@@ -852,14 +884,15 @@ class HP8903BRemote:
 			if not self.measure(show_errors=False, allow_lcl_retry=False):
 				messagebox.showerror("Measurement retry failed", self.status.get())
 			else:
-				self.status.set("Measurement settings restored after GPIB recovery; reading updated")
+				self.status.set("Measurement settings restored after LCL; reading updated")
 		except Exception as retry_exc:
-			self.status.set(f"Measurement retry failed after GPIB recovery: {retry_exc}")
+			self.status.set(f"Measurement retry failed after LCL: {retry_exc}")
 			messagebox.showerror("Measurement retry failed", str(retry_exc))
 		return True
 
+	@_shows_busy_state
 	def _relative_absolute_mode_changed(self, _event=None):
-		"""Apply a Relative/Absolute selection and refresh the AC-level reading."""
+		"""Apply a Relative/Absolute selection and refresh the selected measurement."""
 		del _event
 		if not self.connected or self.instrument is None:
 			return
@@ -876,10 +909,10 @@ class HP8903BRemote:
 			self.status.set(f"Could not set Relative/Absolute mode: {exc}")
 			messagebox.showerror("Relative/Absolute mode failed", str(exc))
 			return
-		self.status.set(f"AC level reference set to {self.relative_absolute_mode.get()}")
-		if self.mode.get() == "AC LEVEL":
-			self.measure()
+		self.status.set(f"Reference mode set to {self.relative_absolute_mode.get()}")
+		self.measure()
 
+	@_shows_busy_state
 	def _set_output_impedance(self, _event=None):
 		"""Map the selected termination to its instrument command and report write failures."""
 		del _event
@@ -888,33 +921,37 @@ class HP8903BRemote:
 			command = commands[self.output_impedance.get()]
 		except KeyError:
 			raise ValueError(f"Unsupported termination impedance: {self.output_impedance.get()}") from None
-		self._refresh()
 		if not self.connected or self.instrument is None:
-			return
+			return True
 		try:
 			self.instrument.write(command)
+			self._refresh()
 			self.status.set(f"Output impedance set to {self.output_impedance.get()}")
+			return True
 		except Exception as exc:
 			if _is_visa_timeout(exc):
 				if not self._confirm_timeout_recovery(exc):
 					self.status.set(f"Output impedance update timed out: {exc}")
-					return
+					return False
 				try:
 					self._reapply_measurement_state()
 					self.instrument.write(command)
+					self._refresh()
 					if not self.measure(show_errors=False, allow_lcl_retry=False):
 						messagebox.showerror("Measurement retry failed", self.status.get())
-						return
+						return False
 				except Exception as retry_exc:
-					self.status.set(f"Output impedance retry failed after GPIB recovery: {retry_exc}")
+					self.status.set(f"Output impedance retry failed after LCL: {retry_exc}")
 					messagebox.showerror("Output impedance failed", str(retry_exc))
-					return
+					return False
 				self.status.set(f"Output impedance set to {self.output_impedance.get()}")
-				return
+				return True
 			self.status.set(f"Output impedance failed: {exc}")
 			messagebox.showerror("Output impedance failed", str(exc))
+			return False
 
-	def _sync_source_settings(self, allow_lcl_retry=True):
+	@_shows_busy_state
+	def _sync_source_settings(self, allow_lcl_retry=True, measure_after_retry=True):
 		"""Query source frequency and amplitude, convert them to current UI units, and report status."""
 		# 10.0SP exposes source settings on the instrument displays before RL/RR are queried.
 		if not self.connected or self.instrument is None:
@@ -948,11 +985,11 @@ class HP8903BRemote:
 					source_power_log = _parse_decibel_reading(amplitude_response, "dB")
 
 			if frequency_hz >= 1000:
-				self.frequency.set(f"{frequency_hz / 1000:.6g}")
-				self.frequency_unit.set("kHz")
+				frequency_value = f"{frequency_hz / 1000:.6g}"
+				frequency_unit = "kHz"
 			else:
-				self.frequency.set(f"{frequency_hz:.6g}")
-				self.frequency_unit.set("Hz")
+				frequency_value = f"{frequency_hz:.6g}"
+				frequency_unit = "Hz"
 
 			if source_power_log is not None:
 				if level_unit == "dBm/dBu":
@@ -971,7 +1008,14 @@ class HP8903BRemote:
 					amplitude_volts ** 2 / self._impedance_ohms() * 1000)
 			else:
 				level = amplitude_volts
-			self.level.set(f"{level:.6g}")
+			self._updating_source_fields = True
+			try:
+				self.frequency.set(frequency_value)
+				self.frequency_unit.set(frequency_unit)
+				self.level.set(f"{level:.6g}")
+			finally:
+				self._updating_source_fields = False
+			self._set_source_settings_dirty(False)
 			self._refresh()
 			self.status.set("Source settings synchronized from instrument")
 			if hasattr(self, "response"):
@@ -986,17 +1030,21 @@ class HP8903BRemote:
 					return False
 				try:
 					self._reapply_measurement_state()
-					if not self._sync_source_settings(allow_lcl_retry=False):
+					if not self._sync_source_settings(
+							allow_lcl_retry=False, measure_after_retry=measure_after_retry):
 						return False
-					return self.measure(show_errors=False, allow_lcl_retry=False)
+					if measure_after_retry:
+						return self.measure(show_errors=False, allow_lcl_retry=False)
+					return True
 				except Exception as retry_exc:
-					self.status.set(f"Source synchronization retry failed after GPIB recovery: {retry_exc}")
+					self.status.set(f"Source synchronization retry failed after LCL: {retry_exc}")
 					messagebox.showerror("Source settings unavailable", str(retry_exc))
 					return False
 			self.status.set(f"Could not synchronize source settings: {exc}")
 			messagebox.showerror("Source settings unavailable", str(exc))
 			return False
 
+	@_shows_busy_state
 	def measure(self, show_errors=True, wait_for_settle=True, allow_lcl_retry=True):
 		"""Validate settings, read the selected measurement, and optionally show modal errors."""
 		if not self.connected or self.instrument is None:
@@ -1010,10 +1058,12 @@ class HP8903BRemote:
 				messagebox.showerror("Invalid setting", error)
 			return False
 		mode = self.mode.get()
+		frequency = "--"
 		try:
-			if mode == "AC LEVEL":
+			if mode in ("AC LEVEL", "SINAD", "DISTORTION"):
 				frequency = self._read_instrument_measurement("FREQUENCY", wait_for_settle)
-				ac_level = self._read_instrument_measurement("AC LEVEL", wait_for_settle)
+			if mode == "AC LEVEL":
+				display_value = self._read_instrument_measurement("AC LEVEL", wait_for_settle)
 			else:
 				display_value = self._read_instrument_measurement(mode, wait_for_settle)
 		except Exception as exc:
@@ -1029,7 +1079,7 @@ class HP8903BRemote:
 						wait_for_settle=wait_for_settle,
 						allow_lcl_retry=False)
 				except Exception as retry_exc:
-					error = f"Measurement retry failed after GPIB recovery: {retry_exc}"
+					error = f"Measurement retry failed after LCL: {retry_exc}"
 					self.status.set(error)
 					if show_errors:
 						messagebox.showerror("Measurement retry failed", str(retry_exc))
@@ -1037,19 +1087,14 @@ class HP8903BRemote:
 			if show_errors:
 				messagebox.showerror("Measurement failed", str(exc))
 			return False
-		if mode == "AC LEVEL":
-			self.ac_level_display_value.set(ac_level)
-			self.frequency_display_value.set(frequency)
-			self.single_measurement_display.pack_forget()
-			self.dual_measurement_display.pack(fill="x")
-		else:
-			self.display_caption.set({"DISTORTION": "DISTORTION + NOISE",
-									  "SINAD": "SINAD",
-									  "DC LEVEL": "DC LEVEL"}[mode])
-			self.display_value.set(display_value)
-			self.dual_measurement_display.pack_forget()
-			self.single_measurement_display.pack(fill="x")
-		self._refresh()
+		self.display_caption.set({
+			"AC LEVEL": "AC LEVEL",
+			"DISTORTION": "DISTORTION + NOISE",
+			"SINAD": "SINAD",
+			"DC LEVEL": "DC LEVEL",
+		}[mode])
+		self.display_value.set(display_value)
+		self.frequency_display_value.set(frequency)
 		return True
 
 	def _read_mode_changed(self):
@@ -1173,8 +1218,13 @@ class HP8903BRemote:
 			if not response:
 				raise ValueError("Instrument returned an empty DC level reading")
 			if self.log_linear_mode.get() == "Log":
-				value = _parse_decibel_reading(response, "dBV")
-				return f"{value:.5g} dBV"
+				unit = (
+					"dB" if self.relative_absolute_mode.get() == "Relative" else "dBV")
+				value = _parse_decibel_reading(response, unit)
+				return f"{value:.5g} dB"
+			if self.relative_absolute_mode.get() == "Relative":
+				value = _parse_percentage_reading(response)
+				return f"{value:.5g}%"
 			return _format_engineering_reading(response, "V")
 		if mode == "DISTORTION":
 			if self.log_linear_mode.get() == "Log":
@@ -1200,40 +1250,51 @@ class HP8903BRemote:
 		time.sleep(SOURCE_SETTLE_SECONDS)
 		self.instrument.write(f"AP{level:.12g}VL")
 
+	@_shows_busy_state
 	def _set_source(self):
 		"""Apply source settings, recover once after a timeout, and measure in Manual mode."""
 		if not self.connected or self.instrument is None:
-			self._refresh()
 			return
 		try:
 			self._send_source_settings()
 		except (ValueError, OverflowError) as exc:
 			self.status.set(f"Source settings failed: {exc}")
 			messagebox.showerror("Source settings failed", str(exc))
-			self._refresh()
 			return
 		except Exception as exc:
 			if not _is_visa_timeout(exc):
 				self.status.set(f"Source settings failed: {exc}")
 				messagebox.showerror("Source settings failed", str(exc))
-				self._refresh()
 				return
 			self.status.set(f"Source settings timed out: {exc}")
 			if not self._confirm_timeout_recovery(exc):
-				self._refresh()
 				return
 			try:
 				self._reapply_measurement_state()
 				self._send_source_settings()
 			except Exception as retry_exc:
-				self.status.set(f"Source settings retry failed after GPIB recovery: {retry_exc}")
+				self.status.set(f"Source settings retry failed after LCL: {retry_exc}")
 				messagebox.showerror("Source settings retry failed", str(retry_exc))
-				self._refresh()
 				return
+		self._set_source_settings_dirty(False)
 		self.status.set("Source settings sent to instrument")
 		self._refresh()
 		if self.read_mode.get() == "MANUAL":
 			self._measure_once()
+
+	def _source_fields_changed(self, *_args):
+		"""Mark the SET SOURCE button when a source input changes outside instrument sync."""
+		if not self._updating_source_fields:
+			self._set_source_settings_dirty(True)
+
+	def _set_source_settings_dirty(self, dirty):
+		"""Change the SET SOURCE button color to show whether inputs are unapplied."""
+		self._source_settings_dirty = dirty
+		button = getattr(self, "set_source_button", None)
+		if button is not None:
+			button.configure(
+				bg="#a85d22" if dirty else self.KEY,
+				activebackground="#c7772e" if dirty else "#647278")
 
 	def _refresh(self):
 		"""Update the small readout with source settings without initiating hardware I/O."""
@@ -1246,6 +1307,7 @@ class HP8903BRemote:
 			text=f"{freq_text}   {self.level.get()} {self.level_unit.get()}   "
 				 f"OUT Z: {self.output_impedance.get()}")
 
+	@_shows_busy_state
 	def _measure_once(self):
 		"""Request one manual measurement and report its result in the status area."""
 		if self.read_mode.get() != "MANUAL" or self.auto_read_enabled.get():
@@ -1253,6 +1315,7 @@ class HP8903BRemote:
 		if self.measure():
 			self.status.set("Manual measurement updated")
 
+	@_shows_busy_state
 	def connect(self):
 		"""Open the selected VISA resource, initialize tracked modes, and take an initial reading."""
 		if self.connected:
@@ -1274,23 +1337,31 @@ class HP8903BRemote:
 			self.resource_manager = rm
 			self.instrument = instrument
 			self.connected = True
-			self._update_connection_theme()
-			self._set_connection_controls()
 			self.status.set(f"Connecting: {resource}")
+			self._updating_source_fields = True
+			try:
+				self.level_unit.set("dBm/dBu")
+			finally:
+				self._updating_source_fields = False
 			# Automatic mode is selected before the application applies its tracked settings.
 			instrument.write("*AU")
 			time.sleep(SOURCE_SETTLE_SECONDS)
-			self.status.set(f"Connected: {resource}")
-			self._set_output_impedance()
+			if not self._set_output_impedance():
+				raise RuntimeError("Could not apply the output impedance during connection")
 			self._write_log_linear_mode()
 			self._write_relative_absolute_mode()
-			self._sync_source_settings()
+			if not self._sync_source_settings():
+				raise RuntimeError("Could not synchronize the instrument's source settings")
 			self.hp_bp_filter.set("")
 			self.lp_filter.set("")
 			self._write_filter_group("HP/BP")
 			self._write_filter_group("LP")
 			time.sleep(SOURCE_SETTLE_SECONDS)
-			self.measure()
+			if not self.measure():
+				raise RuntimeError("The initial measurement failed; connection was not completed")
+			self._update_connection_theme()
+			self._set_connection_controls()
+			self.status.set(f"Connected: {resource}")
 		except ImportError:
 			# Close partially opened VISA objects and explain the missing dependency to the user.
 			cleanup_errors = []
@@ -1316,8 +1387,6 @@ class HP8903BRemote:
 					instrument = self.instrument
 					self.resource_manager = rm
 					self.connected = True
-					self._update_connection_theme()
-					self._set_connection_controls()
 					try:
 						instrument.write("*AU")
 						time.sleep(SOURCE_SETTLE_SECONDS)
@@ -1327,13 +1396,14 @@ class HP8903BRemote:
 						self.hp_bp_filter.set("")
 						self.lp_filter.set("")
 						self._reapply_measurement_state()
-						self._sync_source_settings(allow_lcl_retry=False)
+						if not self._sync_source_settings(allow_lcl_retry=False):
+							raise RuntimeError("Could not synchronize source settings after LCL")
 						if not self.measure(show_errors=False, allow_lcl_retry=False):
-							error = self.status.get()
-							self.status.set(f"Connected after GPIB recovery, but retry measurement failed: {error}")
-							messagebox.showerror("Measurement retry failed", error)
-						else:
-							self.status.set(f"Connected: {resource} (recovered after GPIB timeout)")
+							raise RuntimeError(
+								f"Initial measurement failed after LCL: {self.status.get()}")
+						self._update_connection_theme()
+						self._set_connection_controls()
+						self.status.set(f"Connected: {resource} (recovered after LCL)")
 						return
 					except Exception as retry_exc:
 						exc = retry_exc
@@ -1359,6 +1429,7 @@ class HP8903BRemote:
 				detail += "\n\nCleanup errors: " + "; ".join(cleanup_errors)
 			messagebox.showerror("Connection failed", detail)
 
+	@_shows_busy_state
 	def disconnect(self):
 		"""Close VISA resources, clear the display, and restore the disconnected UI state."""
 		errors = []
@@ -1382,15 +1453,23 @@ class HP8903BRemote:
 		self._set_connection_controls()
 		self.display_caption.set("NOT CONNECTED")
 		self.display_value.set("--")
-		self.ac_level_display_value.set("--")
 		self.frequency_display_value.set("--")
-		self.dual_measurement_display.pack_forget()
-		self.single_measurement_display.pack(fill="x")
 		self.readout.config(text="No instrument connected")
 		self.status.set("Disconnected" if not errors else "Disconnected with VISA cleanup error")
 		if errors:
 			messagebox.showerror("Disconnect failed", "\n".join(errors))
 
+	def _send_clear_bus(self):
+		"""Send the HP 8903B CL command through the normal command/error path."""
+		self.command.set("CL")
+		self.send_command()
+
+	def _send_reset_command(self):
+		"""Send the HP 8903B 41.0SP reset through the normal command/error path."""
+		self.command.set("41.0SP")
+		self.send_command()
+
+	@_shows_busy_state
 	def send_command(self, allow_lcl_retry=True):
 		"""Send raw instrument commands, routing recognized queries and tracked modes specially."""
 		command = self.command.get().strip()
@@ -1424,19 +1503,33 @@ class HP8903BRemote:
 			if normalized in ("R0", "R1"):
 				mode = "Relative" if normalized == "R1" else "Absolute"
 				self._write_relative_absolute_mode(mode)
-				self._show_response(f"AC level reference set to {mode}.")
-				if self.mode.get() == "AC LEVEL":
-					self.measure()
+				self._show_response(f"Reference mode set to {mode}.")
+				self.measure()
 				return
-			if normalized == "*RST":
-				# Reset restores the instrument defaults, so immediately reapply UI-tracked modes.
+			if normalized == "41.0SP":
+				# Reset the analyzer and synchronize the app to its power-on defaults.
 				self.instrument.write(command)
 				for measurement_mode in self.log_linear_mode_by_function:
 					self.log_linear_mode_by_function[measurement_mode] = "Linear"
 				self.log_linear_mode.set("Linear")
 				self._applied_log_linear_mode = "Linear"
+				self.mode.set("AC LEVEL")
+				self._last_selected_measurement_mode = "AC LEVEL"
 				self.relative_absolute_mode.set("Absolute")
 				self._applied_relative_absolute_mode = "Absolute"
+				self._updating_source_fields = True
+				try:
+					self.frequency.set("1.000")
+					self.frequency_unit.set("kHz")
+					self.level.set("1.000")
+					self.level_unit.set("dBm/dBu")
+					self.output_impedance.set("600 Ω")
+				finally:
+					self._updating_source_fields = False
+				self._set_source_settings_dirty(False)
+				self.display_caption.set("AC LEVEL")
+				self.display_value.set("--")
+				self.frequency_display_value.set("--")
 				# Reset also clears filters; keep the checkbox state and instrument state aligned.
 				self._track_filter_command("H0")
 				self._track_filter_command("L0")
@@ -1444,7 +1537,11 @@ class HP8903BRemote:
 				self._write_relative_absolute_mode()
 				self._write_filter_group("HP/BP")
 				self._write_filter_group("LP")
-				reset_message = "Reset sent; Log/Linear set to Linear and reference set to Absolute; filters cleared."
+				if not self._sync_source_settings(measure_after_retry=False):
+					raise RuntimeError("Could not synchronize source settings after reset")
+				reset_message = (
+					"Reset sent; source and measurement displays restored to power-on defaults; "
+					"filters cleared.")
 				self._show_response(reset_message)
 				self.measure()
 				return
@@ -1454,10 +1551,12 @@ class HP8903BRemote:
 				self._show_response(str(result).strip())
 			else:
 				self.instrument.write(command)
-				self._track_filter_command(normalized)
+				filter_state_changed = self._track_filter_command(normalized)
 				response = ("Command sent; check the instrument displays for source settings."
 							if normalized == "10.0SP" else "Command sent.")
 				self._show_response(response)
+				if filter_state_changed:
+					self.measure()
 		except Exception as exc:
 			if _is_visa_timeout(exc) and allow_lcl_retry:
 				if not self._confirm_timeout_recovery(exc):
@@ -1467,7 +1566,7 @@ class HP8903BRemote:
 					self._reapply_measurement_state()
 					self.send_command(allow_lcl_retry=False)
 				except Exception as retry_exc:
-					self._show_response(f"I/O retry failed after GPIB recovery: {retry_exc}")
+					self._show_response(f"I/O retry failed after LCL: {retry_exc}")
 				return
 			self._show_response(f"I/O error: {exc}")
 
